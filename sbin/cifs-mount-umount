@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# cifs-mount-umount - root helper that unmounts every CIFS mount below the
+# mount path of one share set, read from /etc/cifs-mount/<name>.conf.
+# Exists so the unprivileged screen-lock/logout hook (cifs-mount-keyring lock
+# <name>) can end all open SMB sessions of the set immediately; the generated
+# sudoers rule /etc/sudoers.d/cifs-mount-<name> allows exactly
+# "cifs-mount-umount <name>". The config is trusted only when it is owned by
+# root and not writable by group or others. Busy mounts are detached lazily
+# (umount -l). Other paths and non-CIFS filesystems are never touched.
+# Usage: cifs-mount-umount <name>
+# Exit codes: 0 ok, 1 missing/untrusted/invalid config, 2 usage error.
+set -u
+
+CONF_DIR=/etc/cifs-mount
+
+conf_is_trusted() { # conf_is_trusted <conf> <owner-uid>
+    local f="$1" owner mode
+    [ -f "$f" ] && [ ! -L "$f" ] || return 1
+    read -r owner mode < <(stat -c '%u %a' "$f") || return 1
+    [ "$owner" = "$2" ] && [ $((8#$mode & 8#022)) -eq 0 ]
+}
+
+cifs_mount_umount_all() { # cifs_mount_umount_all <conf> <mounts-file> <umount-binary>
+    local conf="$1" mounts_file="$2" umount_bin="$3" mount_path mp
+    mount_path="$(sed -n 's/^MOUNT_PATH=//p' "$conf" | tail -n 1)"
+    [[ "$mount_path" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || { echo "cifs-mount-umount: invalid MOUNT_PATH in $conf" >&2; return 1; }
+    while read -r mp; do
+        "$umount_bin" "$mp" 2>/dev/null || "$umount_bin" -l "$mp"
+    done < <(awk -v prefix="$mount_path/" '$3 == "cifs" && index($2, prefix) == 1 { print $2 }' "$mounts_file")
+    return 0
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    if [ $# -ne 1 ] || ! [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
+        echo "usage: cifs-mount-umount <name>" >&2
+        exit 2
+    fi
+    conf="$CONF_DIR/$1.conf"
+    if ! conf_is_trusted "$conf" 0; then
+        echo "cifs-mount-umount: $conf missing, not owned by root or writable by others" >&2
+        exit 1
+    fi
+    cifs_mount_umount_all "$conf" /proc/mounts /usr/bin/umount || exit 1
+fi

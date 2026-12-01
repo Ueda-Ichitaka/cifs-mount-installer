@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+# netshare-wallet - reads and writes netshare-keyring credentials in KWallet
+# through the org.kde.KWallet D-Bus API (kwalletd5).
+# Exists because kwallet-query is unusable for scripts: it exits 0 on errors,
+# prints its error messages on stdout, and silently skips writes into folders
+# that do not exist. This helper uses one D-Bus connection, creates missing
+# folders, and reports real exit codes. Secrets travel only via stdin/stdout,
+# never via the command line.
+#
+# Usage:
+#   netshare-wallet read  <folder> <entry>   value on stdout (no newline)
+#   netshare-wallet write <folder> <entry>   value from stdin (taken verbatim)
+# Exit codes: 0 ok, 1 wallet/D-Bus error, 2 usage error, 3 folder/entry missing.
+import sys
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+BUS_NAME = "org.kde.kwalletd5"
+OBJ_PATH = "/modules/kwalletd5"
+IFACE = "org.kde.KWallet"
+WALLET = "kdewallet"
+APP_ID = "netshare-keyring"
+# open() can wait for the user to answer KWallet's unlock/allow-access dialog
+OPEN_TIMEOUT_MS = 120_000
+CALL_TIMEOUT_MS = 25_000
+
+
+class WalletError(Exception):
+    pass
+
+
+def call(conn, method, signature, args, reply, timeout=CALL_TIMEOUT_MS):
+    try:
+        result = conn.call_sync(BUS_NAME, OBJ_PATH, IFACE, method,
+                                GLib.Variant(signature, args), GLib.VariantType(reply),
+                                Gio.DBusCallFlags.NONE, timeout, None)
+    except GLib.Error as err:
+        raise WalletError(f"{method}: {err.message}") from err
+    return result.unpack()[0]
+
+
+def main(argv):
+    if len(argv) != 4 or argv[1] not in ("read", "write"):
+        print("usage: netshare-wallet read|write <folder> <entry>", file=sys.stderr)
+        return 2
+    action, folder, entry = argv[1], argv[2], argv[3]
+    value = sys.stdin.read() if action == "write" else None
+
+    try:
+        conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        handle = call(conn, "open", "(sxs)", (WALLET, 0, APP_ID), "(i)", OPEN_TIMEOUT_MS)
+    except (GLib.Error, WalletError) as err:
+        print(f"netshare-wallet: cannot open wallet: {err}", file=sys.stderr)
+        return 1
+    if handle < 0:
+        print(f"netshare-wallet: wallet {WALLET} could not be opened", file=sys.stderr)
+        return 1
+
+    try:
+        if action == "read":
+            if not call(conn, "hasEntry", "(isss)", (handle, folder, entry, APP_ID), "(b)"):
+                print(f"netshare-wallet: {folder}/{entry} not found", file=sys.stderr)
+                return 3
+            sys.stdout.write(call(conn, "readPassword", "(isss)",
+                                  (handle, folder, entry, APP_ID), "(s)"))
+            return 0
+        if not call(conn, "hasFolder", "(iss)", (handle, folder, APP_ID), "(b)"):
+            if not call(conn, "createFolder", "(iss)", (handle, folder, APP_ID), "(b)"):
+                print(f"netshare-wallet: cannot create folder {folder}", file=sys.stderr)
+                return 1
+        rc = call(conn, "writePassword", "(issss)", (handle, folder, entry, value, APP_ID), "(i)")
+        if rc != 0:
+            print(f"netshare-wallet: writing {folder}/{entry} failed ({rc})", file=sys.stderr)
+            return 1
+        return 0
+    except WalletError as err:
+        print(f"netshare-wallet: {err}", file=sys.stderr)
+        return 1
+    finally:
+        try:
+            call(conn, "close", "(ibs)", (handle, False, APP_ID), "(i)")
+        except WalletError:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
