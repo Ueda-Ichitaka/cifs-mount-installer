@@ -32,4 +32,12 @@ HOME="$H" "$SUT" > /dev/null 2>&1; rc=$?
 check "reinstall exits 0" $rc
 [ "$(find "$H" -type f | wc -l)" -eq 2 ]; check "installs exactly two files" $?
 
+# --- hint when secret-tool is missing -------------------------------------------------
+P="$T/path"; mkdir -p "$P"
+for c in bash dirname id install; do ln -s "$(command -v "$c")" "$P/$c"; done
+HOME="$H" PATH="$P" "$SUT" > /dev/null 2> "$T/err"; rc=$?
+check "without secret-tool: still installs (single-mode sets do not need it)" $rc
+grep -q 'libsecret-tools (Debian/Ubuntu)' "$T/err" && grep -q 'libsecret (Arch)' "$T/err" && grep -q 'multiuser' "$T/err"
+check "without secret-tool: names the package per distro and that multiuser sets need it" $?
+
 finish

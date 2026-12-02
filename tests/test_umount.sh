@@ -53,6 +53,15 @@ printf 'MOUNT_PATH=relative\n' > "$T/rel.conf"
 cifs_mount_umount_all "$T/rel.conf" "$T/mounts" "$T/umount"; rc=$?
 [ "$rc" -ne 0 ] && [ ! -s "$CALLS" ]; check "config with relative MOUNT_PATH: fails, unmounts nothing" $?
 
+# --- single-mode credential removal ---------------------------------------------
+mkdir -p "$T/run"
+echo secret > "$T/run/nas.cred"; echo other > "$T/run/nas2.cred"
+cifs_mount_forget_cred "$T/run" nas; rc=$?
+[ "$rc" -eq 0 ] && [ ! -e "$T/run/nas.cred" ] && [ -e "$T/run/nas2.cred" ]
+check "forget_cred deletes only the set's runtime credential" $?
+cifs_mount_forget_cred "$T/run" nas; check "forget_cred without a credential returns 0" $?
+cifs_mount_forget_cred "$T/missing-run" nas; check "forget_cred without the runtime directory returns 0" $?
+
 # --- config trust -------------------------------------------------------------
 chmod 0644 "$T/nas.conf"
 conf_is_trusted "$T/nas.conf" "$(id -u)"; check "trusts 0644 config of the expected owner" $?

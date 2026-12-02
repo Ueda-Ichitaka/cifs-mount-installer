@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # test_keyring.sh - tests for bin/cifs-mount-keyring.
-# Exists to verify the desktop keyring -> kernel keyring bridge of one share
-# set and its screen-lock handling without touching the real secret service,
+# Exists to verify the desktop keyring -> kernel keyring bridge of multiuser
+# share sets, the sudo helper calls of single-mode share sets and the
+# screen-lock handling of both without touching the real secret service,
 # keyring, DNS or mounts: every external command (secret-tool, keyctl, getent,
 # sudo, busctl, dbus-monitor) is a stub that logs its arguments and stdin.
+# The lsdf config has MODE=multiuser, the nas config has no MODE (multiuser).
 # The secret-tool stub follows the real tool's contract (lookup prints the
 # raw secret without newline; not found exits 1 with empty stdout).
 set -u
@@ -13,6 +15,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 SUT="$REPO/bin/cifs-mount-keyring"
 UMOUNT_CALL_LSDF="sudo -n /usr/local/sbin/cifs-mount-umount lsdf"
 UMOUNT_CALL_NAS="sudo -n /usr/local/sbin/cifs-mount-umount nas"
+UMOUNT_CALL_HOME="sudo -n /usr/local/sbin/cifs-mount-umount home"
+UNLOCK_CALL_HOME="sudo -n /usr/local/sbin/cifs-mount-unlock home"
 LSDF_ADD="keyctl padd logon cifs:d:os.lsdf.kit.edu @u stdin=[os2554:svc:p w]"
 
 setup() {
@@ -20,7 +24,8 @@ setup() {
     mkdir -p "$T/bin" "$T/etc" "$T/run"
     export CALLS="$T/calls.log" CIFS_MOUNT_CONF_DIR="$T/etc" XDG_RUNTIME_DIR="$T/run"
     : > "$CALLS"
-    printf '# t\nNAME=lsdf\nUSERNAME=os2554\nDOMAIN=os.lsdf.kit.edu\nMOUNT_PATH=/lsdf\nSERVERS=os.lsdf.kit.edu\n' > "$T/etc/lsdf.conf"
+    printf '# t\nNAME=lsdf\nMODE=multiuser\nUSERNAME=os2554\nDOMAIN=os.lsdf.kit.edu\nMOUNT_PATH=/lsdf\nSERVERS=os.lsdf.kit.edu\n' > "$T/etc/lsdf.conf"
+    printf '# t\nNAME=home\nMODE=single\nUSERNAME=nasuser\nDOMAIN=\nMOUNT_PATH=/dhuaddan\nSERVERS=192.168.0.176\n' > "$T/etc/home.conf"
     printf '# t\nNAME=nas\nUSERNAME=ueda\nDOMAIN=\nMOUNT_PATH=/mnt/nas\nSERVERS=nas.example.org 192.168.0.9\n' > "$T/etc/nas.conf"
     # secret-tool stub: lookup prints $ST_<name> (no newline), exit 1 if unset
     cat > "$T/bin/secret-tool" <<'EOF'
@@ -50,7 +55,7 @@ case "$1" in
   *) echo "keyctl $*" >> "$CALLS" ;;
 esac
 EOF
-    printf '#!/usr/bin/env bash\necho "sudo $*" >> "$CALLS"\n' > "$T/bin/sudo"
+    printf '#!/usr/bin/env bash\necho "sudo $*" >> "$CALLS"\nexit ${SUDO_RC:-0}\n' > "$T/bin/sudo"
     printf '#!/usr/bin/env bash\necho "busctl $*" >> "$CALLS"\necho "b ${SCREEN_ACTIVE:-false}"\n' > "$T/bin/busctl"
     printf '#!/usr/bin/env bash\necho "dbus-monitor $*" >> "$CALLS"\ncat "$MONITOR_OUTPUT"\n' > "$T/bin/dbus-monitor"
     chmod +x "$T/bin/"*
@@ -58,7 +63,7 @@ EOF
     export ST_lsdf='svc:p w' ST_nas='n:pw'
     export GETENT_nas_example_org=$'2001:db8::5    STREAM nas.example.org\n2001:db8::5    DGRAM\n192.0.2.7      STREAM\n192.0.2.7      DGRAM'
     export GETENT_192_168_0_9=$'192.168.0.9     STREAM 192.168.0.9\n192.168.0.9     DGRAM'
-    unset SCREEN_ACTIVE MONITOR_OUTPUT KEY_cifs_d_os_lsdf_kit_edu KEY_cifs_a_192_0_2_7 KEY_cifs_a_2001_db8__5 KEY_cifs_a_192_168_0_9
+    unset SUDO_RC SCREEN_ACTIVE MONITOR_OUTPUT KEY_cifs_d_os_lsdf_kit_edu KEY_cifs_a_192_0_2_7 KEY_cifs_a_2001_db8__5 KEY_cifs_a_192_168_0_9
 }
 teardown() { rm -rf "$T"; unset CALLS; }
 has_call() { has_line "$CALLS" "$1"; }
@@ -175,6 +180,40 @@ export MONITOR_OUTPUT="$T/mon.txt" SCREEN_ACTIVE=true KEY_cifs_d_os_lsdf_kit_edu
 "$SUT" watch lsdf > /dev/null 2>&1
 ! grep -q '^keyctl padd' "$CALLS"; check "watch does not unlock at start while the screen is locked" $?
 has_call "keyctl invalidate 801"; check "watch locks at start while the screen is locked" $?
+teardown
+
+# --- single mode ------------------------------------------------------------------
+setup
+"$SUT" unlock home > /dev/null 2>&1; rc=$?
+check "single unlock: exits 0" $rc
+printf '%s\n' "$UNLOCK_CALL_HOME" | cmp -s - "$CALLS"
+check "single unlock: only runs the unlock helper via sudo (no secret-tool, keyctl, getent)" $?
+teardown
+
+setup
+export SUDO_RC=1
+"$SUT" unlock home > /dev/null 2>&1; [ $? -eq 1 ]; check "single unlock: helper failure -> exit 1" $?
+teardown
+
+setup
+"$SUT" lock home > /dev/null 2>&1; rc=$?
+check "single lock: exits 0" $rc
+printf '%s\n' "$UMOUNT_CALL_HOME" | cmp -s - "$CALLS"
+check "single lock: only runs the umount helper via sudo (no keyctl)" $?
+teardown
+
+setup
+export MONITOR_OUTPUT="$T/mon.txt"
+cat > "$MONITOR_OUTPUT" <<'EOF2'
+signal time=2 sender=:1.7 -> destination=(null destination) serial=3 path=/ScreenSaver; interface=org.freedesktop.ScreenSaver; member=ActiveChanged
+   boolean true
+signal time=3 sender=:1.7 -> destination=(null destination) serial=4 path=/ScreenSaver; interface=org.freedesktop.ScreenSaver; member=ActiveChanged
+   boolean false
+EOF2
+"$SUT" watch home > /dev/null 2>&1
+grep -v -e '^dbus-monitor' -e '^busctl' "$CALLS" > "$T/seq.log"
+printf '%s\n' "$UNLOCK_CALL_HOME" "$UMOUNT_CALL_HOME" "$UNLOCK_CALL_HOME" | cmp -s - "$T/seq.log"
+check "single watch: unlock at start, lock on true, unlock on false" $?
 teardown
 
 # --- command line -------------------------------------------------------------------

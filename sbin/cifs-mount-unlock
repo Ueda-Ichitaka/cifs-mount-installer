@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# cifs-mount-unlock - root helper that makes the mount credential of one
+# single-mode CIFS share set available: it decrypts
+# /etc/credstore.encrypted/cifs-mount-<name>.cred (systemd-creds, TPM2 and/or
+# host key, bound to its name) into /run/cifs-mount/<name>.cred (tmpfs, 0600
+# in a 0700 directory), the file the set's autofs map passes to mount.cifs.
+# Exists so the unprivileged login/screen-unlock hook (cifs-mount-keyring
+# unlock <name>) can unlock the set; the generated sudoers rule
+# /etc/sudoers.d/cifs-mount-<name> allows exactly "cifs-mount-unlock <name>".
+# cifs-mount-umount deletes the file again at lock and logout. The config
+# /etc/cifs-mount/<name>.conf is trusted only when it is owned by root and not
+# writable by group or others; multiuser sets (MODE=multiuser or no MODE) are
+# refused, autofs.service decrypts their credential itself.
+# Usage: cifs-mount-unlock <name>
+# Exit codes: 0 ok, 1 missing/untrusted config, refused set or failed
+# decryption, 2 usage error.
+set -u
+
+CONF_DIR=/etc/cifs-mount
+CREDSTORE=/etc/credstore.encrypted
+RUN_DIR=/run/cifs-mount
+
+conf_is_trusted() { # conf_is_trusted <conf> <owner-uid>
+    local f="$1" owner mode
+    [ -f "$f" ] && [ ! -L "$f" ] || return 1
+    read -r owner mode < <(stat -c '%u %a' "$f") || return 1
+    [ "$owner" = "$2" ] && [ $((8#$mode & 8#022)) -eq 0 ]
+}
+
+cifs_mount_unlock() { # cifs_mount_unlock <conf> <credstore-dir> <run-dir> <systemd-creds-binary>
+    local conf="$1" store="$2" run="$3" creds="$4" name mode src tmp
+    name="$(sed -n 's/^NAME=//p' "$conf" | tail -n 1)"
+    mode="$(sed -n 's/^MODE=//p' "$conf" | tail -n 1)"
+    [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || { echo "cifs-mount-unlock: invalid NAME in $conf" >&2; return 1; }
+    [ "$mode" = single ] || { echo "cifs-mount-unlock: $name is not a single-mode set" >&2; return 1; }
+    src="$store/cifs-mount-$name.cred"
+    [ -f "$src" ] || { echo "cifs-mount-unlock: no encrypted credential $src; run install-root.sh" >&2; return 1; }
+    (umask 077; mkdir -p "$run") && chmod 0700 "$run" || return 1
+    tmp="$(umask 077; mktemp "$run/.$name.cred.XXXXXX")" || return 1
+    if ! "$creds" decrypt --name="cifs-mount-$name.cred" "$src" - > "$tmp"; then
+        rm -f "$tmp"
+        echo "cifs-mount-unlock: cannot decrypt $src" >&2
+        return 1
+    fi
+    chmod 0600 "$tmp" && mv -f "$tmp" "$run/$name.cred"
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    if [ $# -ne 1 ] || ! [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
+        echo "usage: cifs-mount-unlock <name>" >&2
+        exit 2
+    fi
+    conf="$CONF_DIR/$1.conf"
+    if ! conf_is_trusted "$conf" 0; then
+        echo "cifs-mount-unlock: $conf missing, not owned by root or writable by others" >&2
+        exit 1
+    fi
+    cifs_mount_unlock "$conf" "$CREDSTORE" "$RUN_DIR" systemd-creds || exit 1
+fi

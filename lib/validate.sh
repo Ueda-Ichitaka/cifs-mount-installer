@@ -1,8 +1,10 @@
+# shellcheck shell=bash
 # validate.sh - input checks shared by bin/cifs-mount-generate and
 # install-root.sh (sourced, not executed).
 # Exists so the generator and the root installer accept exactly the same set
-# names and mount paths: the installer re-checks the generated tree because it
-# may have been edited between generation and "sudo ./install-root.sh".
+# names, mount paths, modes and autofs directories: the installer re-checks
+# the generated tree because it may have been edited between generation and
+# "sudo ./install-root.sh".
 
 CIFS_MOUNT_SYSTEM_DIRS=" /bin /boot /dev /etc /home /lib /lib32 /lib64 /libx32 /media /mnt /opt /proc /root /run /sbin /snap /srv /sys /tmp /usr /var "
 
@@ -19,4 +21,12 @@ valid_mount_path() { # valid_mount_path <path>; absolute, no . or .. components,
 
 conf_value() { # conf_value <conf-file> <key>; value of the last KEY= line
     sed -n "s/^$2=//p" "$1" | tail -n 1
+}
+
+valid_mode() { # valid_mode <mode>; single (one local user owns the mounts) or multiuser (per-user kernel keys)
+    [ "$1" = single ] || [ "$1" = multiuser ]
+}
+
+valid_autofs_dir() { # valid_autofs_dir <dir>; /etc/autofs (Arch) or /etc (Debian/Ubuntu)
+    [ "$1" = /etc/autofs ] || [ "$1" = /etc ]
 }

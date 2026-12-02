@@ -1,37 +1,60 @@
 #!/usr/bin/env bash
-# cifs-mount-generate - generates the system files for one keyring-based CIFS
-# share set (autofs map, master drop-in, runtime config, sudoers rule) from
-# command-line arguments, without root.
+# cifs-mount-generate - generates the system files for one CIFS share set
+# (autofs map, master drop-in, runtime config, sudoers rule and, in multiuser
+# mode, an autofs.service drop-in) from command-line arguments, without root.
 # Exists so that names, servers and paths of a share set are never hard-coded:
 # the generated tree below --out mirrors its install locations under /etc and
 # is reviewed before "sudo ./install-root.sh <out>" copies it into place.
+# The autofs location is detected on this machine: /etc/autofs/auto.master
+# (Arch) or /etc/auto.master (Debian/Ubuntu), with /etc/os-release deciding
+# when neither or both exist. CIFS_MOUNT_SYSROOT sets the system root to
+# inspect (default /).
+#
+# Modes (the mount password is a TPM2/host-key encrypted systemd credential,
+# /etc/credstore.encrypted/cifs-mount-NAME.cred, in both):
+#   single     the mounts belong to one local user (uid=, gid=, 0700/0600).
+#              The root helper cifs-mount-unlock decrypts the credential to
+#              /run/cifs-mount/NAME.cred at login and screen unlock;
+#              cifs-mount-umount deletes it and unmounts at lock and logout.
+#   multiuser  every local user opens an own SMB session with the password
+#              from the desktop keyring (kernel logon keys); autofs.service
+#              decrypts the mount credential through LoadCredentialEncrypted.
 #
 # Usage:
-#   cifs-mount-generate --name NAME --user USERNAME [--domain DOMAIN]
-#                       --mount PATH --share [KEY=]//SERVER/PATH [--share ...]
-#                       [--local-user USER] [--out DIR]
+#   cifs-mount-generate [--mode single|multiuser] --name NAME --user USERNAME
+#                       [--domain DOMAIN] --mount PATH
+#                       --share [KEY=]//SERVER/PATH [--share ...]
+#                       [--echo-interval SECONDS] [--local-user USER] [--out DIR]
 #
-#   --name        share set name; file names and the user service instance
-#                 (a-z, 0-9, _ and -; no dots, sudo ignores dotted
-#                 /etc/sudoers.d files)
-#   --user        remote (SMB) username
-#   --domain      SMB domain; sets domain= on the mounts and makes the user's
-#                 kernel key cifs:d:DOMAIN instead of one cifs:a:<address> key
-#                 per server address
-#   --mount       absolute mount path; each share appears as PATH/KEY
-#   --share       //SERVER/PATH, mounted as PATH/<last path component>, or
-#                 KEY=//SERVER/PATH to choose the folder name; repeatable
-#   --local-user  local desktop user allowed to run the umount helper
-#                 (default: the invoking user)
-#   --out         output directory (default: ./build/NAME)
+#   --mode           single (default) or multiuser, see above
+#   --name           share set name; file names and the user service instance
+#                    (a-z, 0-9, _ and -; no dots, sudo ignores dotted
+#                    /etc/sudoers.d files)
+#   --user           remote (SMB) username
+#   --domain         SMB domain; sets domain= on the mounts. In multiuser mode
+#                    the user's kernel key becomes cifs:d:DOMAIN instead of one
+#                    cifs:a:<address> key per server address
+#   --mount          absolute mount path; each share appears as PATH/KEY
+#   --share          //SERVER/PATH, mounted as PATH/<last path component>, or
+#                    KEY=//SERVER/PATH to choose the folder name; repeatable
+#   --echo-interval  seconds between SMB echo requests (1-600, mount.cifs
+#                    default 60); lower values detect a vanished server sooner
+#   --local-user     local desktop user allowed to run the root helpers and,
+#                    in single mode, owner of the files (default: the invoking
+#                    user)
+#   --out            output directory (default: ./build/NAME)
 #
-# Exit codes: 0 ok, 2 invalid arguments (nothing is written).
+# Exit codes: 0 ok, 1 autofs layout not detectable, 2 invalid arguments
+# (nothing is written in either error case).
 set -euo pipefail
 
 TIMEOUT=60
-MAP_OPTS="multiuser,sec=ntlmssp"
+SYSROOT="${CIFS_MOUNT_SYSROOT:-}"
+LIB="$(dirname "$(readlink -f "$0")")/../lib"
 # shellcheck source=lib/validate.sh
-source "$(dirname "$(readlink -f "$0")")/../lib/validate.sh"
+source "$LIB/validate.sh"
+# shellcheck source=lib/platform.sh
+source "$LIB/platform.sh"
 
 die() { echo "cifs-mount-generate: $*" >&2; exit 2; }
 
@@ -41,16 +64,18 @@ usage() {
 }
 
 main() {
-    local name="" user="" domain="" mount="" local_user="" out=""
+    local mode=single name="" user="" domain="" mount="" local_user="" out="" echo_interval=""
     local -a shares=()
     while [ $# -gt 0 ]; do
         [ $# -ge 2 ] || usage
         case "$1" in
+            --mode) mode="$2" ;;
             --name) name="$2" ;;
             --user) user="$2" ;;
             --domain) domain="$2" ;;
             --mount) mount="$2" ;;
             --share) shares+=("$2") ;;
+            --echo-interval) echo_interval="$2" ;;
             --local-user) local_user="$2" ;;
             --out) out="$2" ;;
             *) usage ;;
@@ -61,11 +86,27 @@ main() {
     out="${out:-build/$name}"
 
     [ -n "$name" ] && [ -n "$user" ] && [ -n "$mount" ] && [ "${#shares[@]}" -gt 0 ] || usage
+    valid_mode "$mode" || die "invalid --mode '$mode' (single or multiuser)"
     valid_set_name "$name" || die "invalid --name '$name' (a-z, 0-9, _ and -, at most 32 characters)"
     [[ "$user" =~ ^[A-Za-z0-9._@-]+$ ]] || die "invalid --user '$user'"
     [ -z "$domain" ] || [[ "$domain" =~ ^[A-Za-z0-9.-]+$ ]] || die "invalid --domain '$domain'"
     [[ "$local_user" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid --local-user '$local_user'"
     valid_mount_path "$mount" || die "invalid --mount '$mount' (absolute path, not / or a system directory)"
+    [ -z "$echo_interval" ] || { [[ "$echo_interval" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$echo_interval" -le 600 ]; } \
+        || die "invalid --echo-interval '$echo_interval' (1-600)"
+
+    local uid="" gid="" cred_id="cifs-mount-$name.cred" opts
+    if [ "$mode" = single ]; then
+        if ! uid="$(id -u "$local_user" 2>/dev/null)" || ! gid="$(id -g "$local_user" 2>/dev/null)"; then
+            die "unknown --local-user '$local_user' (single mode needs its uid and gid)"
+        fi
+        opts="vers=3,sec=ntlmssp${domain:+,domain=$domain},credentials=/run/cifs-mount/$name.cred"
+        opts+=",uid=$uid,gid=$gid,dir_mode=0700,file_mode=0600,iocharset=utf8,nobrl"
+    else
+        opts="multiuser,vers=3,sec=ntlmssp${domain:+,domain=$domain}"
+        opts+=",credentials=/run/credentials/autofs.service/$cred_id,iocharset=utf8,nobrl"
+    fi
+    opts+="${echo_interval:+,echo_interval=$echo_interval}"
 
     local share key unc server seen_keys=" " servers="" entries=""
     for share in "${shares[@]}"; do
@@ -78,59 +119,100 @@ main() {
         seen_keys+="$key "
         server="${unc#//}"; server="${server%%/*}"
         [[ " $servers " == *" $server "* ]] || servers="${servers:+$servers }$server"
-        entries+="$key -fstype=cifs,$MAP_OPTS${domain:+,domain=$domain},credentials=/etc/cifs-mount/$name.cred,iocharset=utf8,nobrl :$unc"$'\n'
+        entries+="$key -fstype=cifs,$opts :$unc"$'\n'
     done
 
-    mkdir -p "$out/etc/cifs-mount" "$out/etc/auto.master.d" "$out/etc/sudoers.d"
+    local distro autofs_dir
+    distro="$(detect_distro "$SYSROOT")"
+    if ! autofs_dir="$(detect_autofs_dir "$SYSROOT")"; then
+        echo "cifs-mount-generate: cannot tell where autofs keeps auto.master on this distro;" \
+            "install autofs first (it creates /etc/autofs/auto.master or /etc/auto.master)" >&2
+        exit 1
+    fi
+
+    mkdir -p "$out/etc/cifs-mount" "$out$autofs_dir/auto.master.d" "$out/etc/sudoers.d"
 
     cat > "$out/etc/cifs-mount/$name.conf" <<EOF
 # $name.conf - settings of the CIFS share set "$name", generated by cifs-mount-generate.
-# Read by cifs-mount-keyring (user service cifs-mount-keyring@$name) to build
-# the kernel logon keys and by the root helper cifs-mount-umount to find the
-# mounts to end. Contains no secrets.
+# Read by cifs-mount-keyring (user service cifs-mount-keyring@$name) to lock
+# and unlock the set and by the root helpers cifs-mount-umount and
+# cifs-mount-unlock. Contains no secrets.
 NAME=$name
+MODE=$mode
 USERNAME=$user
 DOMAIN=$domain
 MOUNT_PATH=$mount
 SERVERS=$servers
+AUTOFS_DIR=$autofs_dir
 EOF
 
     {
-        cat <<EOF
-# auto.$name - autofs map of the CIFS share set "$name" under $mount, generated by cifs-mount-generate.
-# multiuser + sec=ntlmssp: autofs (root) mounts with the root-only credentials
-# in /etc/cifs-mount/$name.cred; each local user's own access opens a separate
-# SMB session with the password from that user's kernel logon key (added by
-# cifs-mount-keyring). Without the key, access is denied, which is how the
-# screen lock and logout lock the shares. There is no uid= option: the session
-# owned by the uid= user is the mount session, so that user would bypass the
-# keyring.
+        echo "# auto.$name - autofs map of the CIFS share set \"$name\" under $mount, generated by cifs-mount-generate."
+        if [ "$mode" = single ]; then
+            cat <<EOF
+# Single-user mode: the mounts belong to $local_user (uid=$uid, modes
+# 0700/0600). They log in with the credential file /run/cifs-mount/$name.cred,
+# which exists only while $local_user is logged in with the screen unlocked
+# (written by cifs-mount-unlock, deleted by cifs-mount-umount). Without it,
+# autofs cannot mount the shares.
 EOF
+        else
+            cat <<EOF
+# Multiuser mode: autofs (root) mounts with the credential that
+# autofs.service decrypts into RAM (LoadCredentialEncrypted, see
+# /etc/systemd/system/autofs.service.d/cifs-mount-$name.conf); each local
+# user's own access opens a separate SMB session with the password from that
+# user's kernel logon key (added by cifs-mount-keyring). Without the key,
+# access is denied, which is how the screen lock and logout lock the shares.
+# There is no uid= option: the session owned by the uid= user is the mount
+# session, so that user would bypass the keyring.
+EOF
+        fi
+        echo "# Not executable: autofs runs executable maps as programs."
         printf '%s' "$entries"
-    } > "$out/etc/auto.$name"
+    } > "$out$autofs_dir/auto.$name"
 
-    cat > "$out/etc/auto.master.d/$name.autofs" <<EOF
-# $name.autofs - autofs master drop-in that mounts the map /etc/auto.$name at $mount.
-# Generated by cifs-mount-generate. Requires "+dir:/etc/auto.master.d" in /etc/auto.master.
-$mount /etc/auto.$name --timeout=$TIMEOUT browse
+    cat > "$out$autofs_dir/auto.master.d/$name.autofs" <<EOF
+# $name.autofs - autofs master drop-in that mounts the map $autofs_dir/auto.$name at $mount.
+# Generated by cifs-mount-generate. Requires "+dir:$autofs_dir/auto.master.d" in $autofs_dir/auto.master.
+$mount $autofs_dir/auto.$name --timeout=$TIMEOUT browse
 EOF
 
+    local rule="/usr/local/sbin/cifs-mount-umount $name"
+    [ "$mode" = single ] && rule+=", /usr/local/sbin/cifs-mount-unlock $name"
     cat > "$out/etc/sudoers.d/cifs-mount-$name" <<EOF
-# cifs-mount-$name - lets $local_user unmount the CIFS share set "$name" without a password.
+# cifs-mount-$name - lets $local_user lock (and in single mode unlock) the CIFS share set "$name" without a password.
 # Generated by cifs-mount-generate. Used by the screen-lock/logout hook
-# (cifs-mount-keyring lock $name); the rule allows exactly this one argument.
-$local_user ALL=(root) NOPASSWD: /usr/local/sbin/cifs-mount-umount $name
+# (cifs-mount-keyring lock|unlock $name); each command allows exactly this one argument.
+$local_user ALL=(root) NOPASSWD: $rule
 EOF
 
-    cat <<EOF
-Generated share set "$name" in $out. Next steps:
-  1. review:            find $out -type f -exec cat {} +
-  2. install (root):    sudo ./install-root.sh $out
-  3. reload autofs:     sudo systemctl reload autofs
-  4. store password:    secret-tool store --label='cifs-mount $name' service cifs-mount name $name user $user
-  5. install (user):    ./install-user.sh
-  6. enable service:    systemctl --user daemon-reload && systemctl --user enable --now cifs-mount-keyring@$name.service
+    if [ "$mode" = multiuser ]; then
+        mkdir -p "$out/etc/systemd/system/autofs.service.d"
+        cat > "$out/etc/systemd/system/autofs.service.d/cifs-mount-$name.conf" <<EOF
+# cifs-mount-$name.conf - autofs.service drop-in of the CIFS share set "$name", generated by cifs-mount-generate.
+# Decrypts the mount credential /etc/credstore.encrypted/$cred_id (TPM2 and/or
+# host key) into RAM at /run/credentials/autofs.service/$cred_id while autofs
+# runs; the map $autofs_dir/auto.$name passes that file to mount.cifs.
+[Service]
+LoadCredentialEncrypted=$cred_id:/etc/credstore.encrypted/$cred_id
 EOF
+    fi
+
+    local step=0
+    next_step() { step=$((step + 1)); printf '  %d. %-18s %s\n' "$step" "$1:" "$2"; }
+    echo "Generated $mode share set \"$name\" in $out (autofs config in $autofs_dir). Next steps:"
+    next_step packages "$(package_install_hint "$distro" "$mode")"
+    next_step review "find $out -type f -exec cat {} +"
+    next_step "install (root)" "sudo ./install-root.sh $out"
+    if [ "$mode" = multiuser ]; then
+        next_step "start autofs" "sudo systemctl daemon-reload && sudo systemctl enable autofs && sudo systemctl restart autofs"
+        next_step "store password" "secret-tool store --label='cifs-mount $name' service cifs-mount name $name user $user"
+    else
+        next_step "start autofs" "sudo systemctl daemon-reload && sudo systemctl enable --now autofs && sudo systemctl reload autofs"
+    fi
+    next_step "install (user)" "./install-user.sh"
+    next_step "enable service" "systemctl --user daemon-reload && systemctl --user enable --now cifs-mount-keyring@$name.service"
 }
 
 main "$@"

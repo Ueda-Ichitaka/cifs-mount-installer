@@ -1,9 +1,10 @@
 # cifs-mount-keyring@.service - systemd user service template that ties access
 # to the CIFS share set %i to the desktop session.
-# Exists to add the set's kernel logon keys at login and screen unlock and to
-# remove them and unmount the set at screen lock and logout, via
-# ~/.local/bin/cifs-mount-keyring. One instance per share set, e.g.
-# cifs-mount-keyring@lsdf.service.
+# Exists to unlock the set at login and screen unlock and to lock and unmount
+# it at screen lock and logout, via ~/.local/bin/cifs-mount-keyring (single
+# mode: the root helpers make the mount credential available or delete it;
+# multiuser mode: the kernel logon keys are added or removed). One instance
+# per share set, e.g. cifs-mount-keyring@lsdf.service.
 [Unit]
 Description=CIFS share set %i follows the screen lock
 PartOf=graphical-session.target
